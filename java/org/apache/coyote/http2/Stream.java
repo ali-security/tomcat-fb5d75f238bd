@@ -485,7 +485,9 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         if (headerException == null) {
             return;
         }
-
+        // The stream will be reset. Swallow any remaining headers in the
+        // header block so the HPACK state is maintained.
+        handler.getHpackDecoder().setHeaderEmitter(Http2UpgradeHandler.HEADER_SINK);
         throw headerException;
     }
 

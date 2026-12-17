@@ -152,6 +152,22 @@ public class TestHttp2Limits extends Http2TestBase {
 
 
     @Test
+    public void testHeaderLimits1x12kin10kChunksThenNewRequest() throws Exception {
+        // The limit is exceeded in the HEADERS frame that starts the header
+        // block. The stream is reset at the end of that frame but the rest of
+        // the header block must still be processed so the connection remains
+        // usable.
+        doTestHeaderLimits(1, 12*1024, 10*1024, FailureMode.STREAM_RESET);
+
+        output.clearTrace();
+        sendSimpleGetRequest(5);
+        parser.readFrame(true);
+        parser.readFrame(true);
+        Assert.assertEquals(getSimpleResponseTrace(5), output.getTrace());
+    }
+
+
+    @Test
     public void testHeaderLimits1x32k() throws Exception {
         // Bug 60232
         doTestHeaderLimits(1, 32*1024, FailureMode.CONNECTION_RESET);
@@ -164,7 +180,7 @@ public class TestHttp2Limits extends Http2TestBase {
         // 500ms per frame write delay to give server a chance to process the
         // stream reset and the connection reset before the request is fully
         // sent.
-        doTestHeaderLimits(1, 32*1024, 1024, 500, FailureMode.CONNECTION_RESET);
+        doTestHeaderLimits(1, 32*1024, 1024, 500, FailureMode.STREAM_RESET_THEN_CONNECTION_RESET);
     }
 
 
@@ -282,6 +298,21 @@ public class TestHttp2Limits extends Http2TestBase {
             Assert.assertNull(e);
             break;
         }
+        case STREAM_RESET_THEN_CONNECTION_RESET: {
+            // Expect a stream reset
+            // On some platform / Connector combinations the TCP connection close
+            // will be processed before the client gets a chance to read the
+            // connection close frame which will trigger an
+            // IOException when we try to read the frame.
+            try {
+                parser.readFrame(true);
+                Assert.assertEquals("3-RST-[11]\n", output.getTrace());
+                output.clearTrace();
+            } catch (IOException ioe) {
+                // Expected on some platforms
+            }
+        }
+            //$FALL-THROUGH$
         case CONNECTION_RESET: {
             // This message uses i18n and needs to be used in a regular
             // expression (since we don't know the connection ID). Generate the
@@ -537,6 +568,10 @@ public class TestHttp2Limits extends Http2TestBase {
             Assert.assertEquals("3-RST-[11]\n", output.getTrace());
             break;
         }
+        case STREAM_RESET_THEN_CONNECTION_RESET: {
+            Assert.fail("Not used");
+            break;
+        }
         case CONNECTION_RESET: {
             // NIO2 can sometimes send window updates depending timing
             skipWindowSizeFrames();
@@ -559,7 +594,7 @@ public class TestHttp2Limits extends Http2TestBase {
         NONE,
         STREAM_RESET,
         CONNECTION_RESET,
-
+        STREAM_RESET_THEN_CONNECTION_RESET,
     }
 
 

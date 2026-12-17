@@ -422,9 +422,9 @@ public class TestHttp2Parser {
         }
 
         @Override
-        public HeaderEmitter headersStart(int streamId, boolean headersEndStream) {
+        public void headersStart(int streamId, boolean headersEndStream) {
             // Each new header block binds the emitter, as Http2UpgradeHandler.headersStart() does
-            return emitter;
+            hpackDecoder.setHeaderEmitter(emitter);
         }
 
         @Override

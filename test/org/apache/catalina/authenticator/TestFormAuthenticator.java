@@ -30,7 +30,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Session;
 import org.apache.catalina.Valve;
+import org.apache.catalina.session.StandardSession;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.TesterMapRealm;
 import org.apache.catalina.startup.TesterServlet;
@@ -291,6 +293,36 @@ public class TestFormAuthenticator extends TomcatBaseTest {
 
         Assert.assertTrue(!originalSessionId.equals(newSessionId));
         client.reset();
+    }
+
+
+    @Test
+    public void testSavedRequestURLNotProtocolRelative() {
+        // Saved request URI, saved query string, expected redirect location
+        String[][] savedRequests = new String[][] {
+                { "/test/path", null, "/test/path" },
+                { "/test/path", "foo=bar", "/test/path?foo=bar" },
+                // Multiple leading slashes must be collapsed else the redirect
+                // would be to another host
+                { "//evil.com/path", null, "/evil.com/path" },
+                { "///evil.com", "foo=bar", "/evil.com?foo=bar" },
+                // Leading backslashes are treated as slashes by browsers so
+                // must be collapsed too
+                { "/\\evil.com/path", null, "/evil.com/path" },
+                { "\\/evil.com", null, "/evil.com" },
+                { "\\\\evil.com", null, "/evil.com" },
+                { "//\\\\evil.com/path", "foo=bar", "/evil.com/path?foo=bar" } };
+
+        FormAuthenticator authenticator = new FormAuthenticator();
+        for (String[] savedRequest : savedRequests) {
+            SavedRequest saved = new SavedRequest();
+            saved.setRequestURI(savedRequest[0]);
+            saved.setQueryString(savedRequest[1]);
+            Session session = new StandardSession(null);
+            session.setNote(Constants.FORM_REQUEST_NOTE, saved);
+
+            Assert.assertEquals(savedRequest[0], savedRequest[2], authenticator.savedRequestURL(session));
+        }
     }
 
 

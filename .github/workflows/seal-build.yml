@@ -1,0 +1,234 @@
+# Sealed-build workflow for org.apache.tomcat.embed:tomcat-embed-core 9.0.56.
+#
+# Upstream Tomcat 9.0.56 ships NO GitHub Actions CI; its only CI recipe is .travis.yml
+# (dist bionic, AdoptOpenJDK 8u282, Ant 1.10.11, APR + tomcat-native built from source,
+# build.properties from build.properties.default + test.threads=4 / relaxTiming /
+# excludePerformance / openssl.path=/dev/null/openssl / apr.loc, then `ant -q clean` and
+# `./.travis/antTest.sh`, i.e. `ant -q test` = test-nio + test-nio2 + test-apr + test-status).
+# This workflow ports that Travis leg to GitHub Actions:
+#   * build: `ant package embed-jars` -> output/embed/tomcat-embed-core.jar (the release jar)
+#   * test:  the Travis leg, split into one job per connector (NIO / NIO2 / APR, selected with
+#            upstream's execute.test.* switches) x two halves of the test tree, so every job
+#            stays well under the job time limit. Together the six jobs run the full suite.
+name: Seal build and test (tomcat-embed-core)
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test class names (e.g. TestHttp2Limits TestChunkedInputFilter). Empty runs the full suite."
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  TOMCAT_VERSION: 9.0.56
+  ANT_VERSION: 1.10.11
+  # .travis.yml's test JDK (AdoptOpenJDK 8u282-b08, x64 tarball).
+  JDK8_URL: https://github.com/AdoptOpenJDK/openjdk8-binaries/releases/download/jdk8u282-b08/OpenJDK8U-jdk_x64_linux_hotspot_8u282b08.tar.gz
+  # tomcat-native.version from build.properties.default. The Travis leg built it against the
+  # bionic system OpenSSL 1.1.1; ubuntu-latest ships OpenSSL 3, so OpenSSL 1.1.1l (the version
+  # the 1.2.31 release binaries bundle) is built once and cached.
+  TCNATIVE_VERSION: 1.2.31
+  OPENSSL_VERSION: 1.1.1l
+
+jobs:
+  build:
+    name: Build tomcat-embed-core jar
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # javac 11 --release 8 (build.xml compiles with release=8 on JDK 9+) reproduces the
+      # public 9.0.56 class files byte for byte.
+      - name: Set up Temurin JDK 11
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11.0.19+7'
+          cache: maven
+          cache-dependency-path: build.properties.default
+
+      - name: Cache Ant and Tomcat build libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/seal-ant
+            ~/tomcat-build-libs
+          key: tomcat-build-${{ runner.os }}-${{ runner.arch }}-ant${{ env.ANT_VERSION }}-${{ hashFiles('build.properties.default') }}
+
+      - name: Install Ant ${{ env.ANT_VERSION }}
+        run: |
+          if [ ! -x "$HOME/seal-ant/apache-ant-${ANT_VERSION}/bin/ant" ]; then
+            mkdir -p "$HOME/seal-ant"
+            for i in 1 2 3 4 5; do
+              curl -sSfL -o /tmp/ant.tar.gz "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" && break
+              sleep 10
+            done
+            tar xzf /tmp/ant.tar.gz -C "$HOME/seal-ant"
+          fi
+          echo "$HOME/seal-ant/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build embed jars
+        # -Dyear=2021: the NOTICE/LICENSE copyright year of the 9.0.56 release (default is the
+        # current year).
+        run: |
+          java -version
+          ant -version
+          ant -noinput -Dyear=2021 package embed-jars
+
+      - name: Stage artifact
+        run: |
+          mkdir -p seal-dist
+          cp output/embed/tomcat-embed-core.jar "seal-dist/tomcat-embed-core-${TOMCAT_VERSION}.jar"
+          ls -l seal-dist
+          echo "jar entries: $(unzip -Z1 seal-dist/tomcat-embed-core-${TOMCAT_VERSION}.jar | wc -l)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tomcat-embed-core-jar
+          path: seal-dist/tomcat-embed-core-*.jar
+          if-no-files-found: error
+
+  test:
+    name: Test ${{ matrix.connector }} ${{ matrix.set }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        connector: [NIO, NIO2, APR]
+        set: [catalina, other]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK 8u282, Ant, OpenSSL, tomcat-native and Tomcat build libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/seal-jdk8
+            ~/seal-ant
+            ~/seal-native
+            ~/tomcat-build-libs
+          key: tomcat-test-${{ runner.os }}-${{ runner.arch }}-jdk8u282-ant${{ env.ANT_VERSION }}-ossl${{ env.OPENSSL_VERSION }}-tcn${{ env.TCNATIVE_VERSION }}-${{ hashFiles('build.properties.default') }}
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libapr1-dev python3
+
+      - name: Install JDK 8u282 and Ant ${{ env.ANT_VERSION }} (as .travis.yml)
+        run: |
+          fetch() { for i in 1 2 3 4 5; do curl -sSfL -o "$2" "$1" && return 0; sleep 10; done; return 1; }
+          if [ ! -x "$HOME/seal-jdk8/jdk/bin/java" ]; then
+            mkdir -p "$HOME/seal-jdk8"
+            fetch "$JDK8_URL" /tmp/jdk8.tar.gz
+            tar xzf /tmp/jdk8.tar.gz -C "$HOME/seal-jdk8"
+            mv "$HOME"/seal-jdk8/jdk8* "$HOME/seal-jdk8/jdk"
+          fi
+          if [ ! -x "$HOME/seal-ant/apache-ant-${ANT_VERSION}/bin/ant" ]; then
+            mkdir -p "$HOME/seal-ant"
+            fetch "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" /tmp/ant.tar.gz
+            tar xzf /tmp/ant.tar.gz -C "$HOME/seal-ant"
+          fi
+          "$HOME/seal-jdk8/jdk/bin/java" -version
+
+      - name: Build OpenSSL ${{ env.OPENSSL_VERSION }} and tomcat-native ${{ env.TCNATIVE_VERSION }}
+        run: |
+          set -e
+          NATIVE="$HOME/seal-native"
+          if [ ! -e "$NATIVE/tcnative/lib/libtcnative-1.so" ]; then
+            fetch() { for i in 1 2 3 4 5; do curl -sSfL -o "$2" "$1" && return 0; sleep 10; done; return 1; }
+            rm -rf "$NATIVE"; mkdir -p "$NATIVE/src"; cd "$NATIVE/src"
+            fetch "https://www.openssl.org/source/old/1.1.1/openssl-${OPENSSL_VERSION}.tar.gz" openssl.tar.gz \
+              || fetch "https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1l/openssl-${OPENSSL_VERSION}.tar.gz" openssl.tar.gz
+            tar xzf openssl.tar.gz
+            (cd "openssl-${OPENSSL_VERSION}" \
+              && ./config --prefix="$NATIVE/openssl" --openssldir="$NATIVE/openssl/ssl" shared \
+                   -Wl,-rpath,"$NATIVE/openssl/lib" > ../openssl-config.log \
+              && make -j"$(nproc)" > ../openssl-make.log 2>&1 \
+              && make install_sw > ../openssl-install.log)
+            fetch "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCNATIVE_VERSION}/source/tomcat-native-${TCNATIVE_VERSION}-src.tar.gz" tcnative.tar.gz
+            tar xzf tcnative.tar.gz
+            cd "tomcat-native-${TCNATIVE_VERSION}-src/native"
+            LDFLAGS="-Wl,-rpath,$NATIVE/openssl/lib" ./configure --with-apr=/usr/bin/apr-1-config \
+              --with-java-home="$HOME/seal-jdk8/jdk" --with-ssl="$NATIVE/openssl" \
+              --prefix="$NATIVE/tcnative"
+            make -j"$(nproc)"
+            make install
+            rm -rf "$NATIVE/src"
+          fi
+          ls -l "$NATIVE/tcnative/lib"
+          "$NATIVE/openssl/bin/openssl" version
+
+      - name: Regenerate expired test PKI
+        # The committed localhost/user1 test certificates and keystores expired in 2023, so the
+        # TLS tests would fail on validity. makeTestCerts.sh regenerates them (test-only files,
+        # never in the jar). It runs with the runner's JDK 17 keytool: OpenSSL 3's default
+        # PKCS12 encryption (PBES2/AES) is unreadable by the 8u282 keytool, while the JKS
+        # stores the script writes are read fine by JDK 8.
+        run: |
+          PATH="$JAVA_HOME_17_X64/bin:$PATH" bash ./.travis/makeTestCerts.sh
+
+      - name: Run tests (./.travis/antTest.sh = ant -q test)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          CONNECTOR: ${{ matrix.connector }}
+          SET: ${{ matrix.set }}
+        run: |
+          export JAVA_HOME="$HOME/seal-jdk8/jdk"
+          export ANT_HOME="$HOME/seal-ant/apache-ant-${ANT_VERSION}"
+          export PATH="$JAVA_HOME/bin:$ANT_HOME/bin:$PATH"
+          export LD_LIBRARY_PATH="$HOME/seal-native/tcnative/lib:$HOME/seal-native/openssl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          java -version
+          ant -version
+
+          if [ -n "$TEST_FILTER" ]; then
+            # Subset mode: the named test classes run on every connector, in the 'catalina'
+            # job of each; the 'other' jobs have nothing to do.
+            if [ "$SET" != "catalina" ]; then
+              echo "test-filter is set (${TEST_FILTER}); selected tests run in the 'catalina' jobs."
+              exit 0
+            fi
+            TEST_NAME=""
+            for tc in $TEST_FILTER; do
+              tc="${tc%%#*}"; tc="${tc%.java}"; tc="${tc##*.}"
+              TEST_NAME="${TEST_NAME:+${TEST_NAME},}**/${tc}.java"
+            done
+          elif [ "$SET" = "catalina" ]; then
+            TEST_NAME="org/apache/catalina/**/Test*.java"
+          else
+            TEST_NAME="javax/**/Test*.java,org/apache/coyote/**/Test*.java,org/apache/el/**/Test*.java,org/apache/jasper/**/Test*.java,org/apache/juli/**/Test*.java,org/apache/naming/**/Test*.java,org/apache/tomcat/**/Test*.java,util/**/Test*.java"
+          fi
+          echo "Connector ${CONNECTOR}, test.name=${TEST_NAME}"
+
+          # build.properties exactly as .travis.yml writes it, plus the connector switch,
+          # the test subset of this job and the APR library location.
+          yes | cp build.properties.default build.properties
+          {
+            echo
+            echo "test.threads=4"
+            echo "test.relaxTiming=true"
+            echo "test.excludePerformance=true"
+            echo "test.openssl.path=/dev/null/openssl"
+            echo "test.apr.loc=$HOME/seal-native/tcnative/lib"
+            echo "execute.test.nio=$([ "$CONNECTOR" = NIO ] && echo true || echo false)"
+            echo "execute.test.nio2=$([ "$CONNECTOR" = NIO2 ] && echo true || echo false)"
+            echo "execute.test.apr=$([ "$CONNECTOR" = APR ] && echo true || echo false)"
+            echo "test.name=${TEST_NAME}"
+          } >> build.properties
+          tail -n 12 build.properties
+
+          ant -q clean
+          ./.travis/antTest.sh
+
+      - name: Show failure logs (as .travis.yml after_failure)
+        if: failure()
+        run: |
+          for f in ant-test.log test-failures.log; do
+            if [ -f "$f" ]; then tail -n 5000 "$f"; fi
+          done

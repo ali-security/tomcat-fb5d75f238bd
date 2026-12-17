@@ -110,6 +110,9 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     // Simple state machine (sequence of states)
     private AtomicReference<ConnectionState> connectionState = new AtomicReference<>(ConnectionState.NEW);
     private volatile long pausedNanoTime = Long.MAX_VALUE;
+    // Set once the client's connection preface has been received. When the preface is read asynchronously, a call to
+    // upgradeDispatch() may be made before this is the case.
+    private volatile boolean prefaceReceived = false;
 
     /**
      * Remote settings are settings defined by the client and sent to Tomcat
@@ -262,8 +265,11 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         // Send the initial settings frame
         writeSettings();
 
-        // Make sure the client has sent a valid connection preface before we
-        // send the response to the original request over HTTP/2.
+        /*
+         * Make sure the client has sent a valid connection preface before we send the response to the original request
+         * over HTTP/2. Note that in the async case, the call below will return immediately and there will be a call
+         * back once the preface has been fully read.
+         */
         try {
             parser.readConnectionPreface(webConnection, stream);
         } catch (Http2Exception e) {
@@ -281,6 +287,12 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
     protected void processConnection(WebConnection webConnection, Stream stream) {
+        /*
+         * The connection preface has been received. Until it has, the read and write timeouts set in init() must remain
+         * in place. If the preface is read asynchronously, init() returns before the preface has been received.
+         */
+        prefaceReceived = true;
+
         // Send a ping to get an idea of round trip time as early as possible
         try {
             pingManager.sendPing(true);
@@ -430,6 +442,20 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         try {
             switch(status) {
             case OPEN_READ:
+                if (!prefaceReceived) {
+                    /*
+                     * The connection preface is being read asynchronously (a direct HTTP/2 connection or a
+                     * connection that used ALPN) and has not been received yet. The read for it is already
+                     * pending and, once it has completed, frame processing will be started by a further call to
+                     * this method.
+                     *
+                     * Do not start reading frames now. Starting a read here would replace the read timeout that
+                     * applies while waiting for the preface. The pending read will initiate all further I/O so
+                     * the socket must not be added back to the poller.
+                     */
+                    result = SocketState.SUSPENDED;
+                    break;
+                }
                 synchronized (socketWrapper) {
                     if (!socketWrapper.canWrite()) {
                         // Only send a ping if there is no other data waiting to be sent.

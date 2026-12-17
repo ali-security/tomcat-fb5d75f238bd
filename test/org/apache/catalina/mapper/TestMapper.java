@@ -307,6 +307,40 @@ public class TestMapper extends LoggingBaseTest {
     }
 
     @Test
+    public void testMapHostTrailingPeriod() throws Exception {
+        MappingData mappingData = new MappingData();
+        MessageBytes host = MessageBytes.newInstance();
+        // Absolute host name
+        host.setString("iowejoiejfoiew.");
+        MessageBytes uri = MessageBytes.newInstance();
+        uri.setString("/foo/bar/blah/bobou/foo");
+        uri.toChars();
+        uri.getCharChunk().setLimit(-1);
+
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah7", mappingData.host.getName());
+        Assert.assertEquals("context2", mappingData.context.getName());
+        Assert.assertEquals("wrapper5", mappingData.wrapper.getName());
+        // The host name must not be changed by the mapping
+        Assert.assertEquals("iowejoiejfoiew.", host.toString());
+
+        // Absolute host name that matches a wild card host
+        mappingData.recycle();
+        host.recycle();
+        host.setString("foo.net.");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah16", mappingData.host.getName());
+        Assert.assertEquals("foo.net.", host.toString());
+
+        // Empty host name uses the default host
+        mappingData.recycle();
+        host.recycle();
+        host.setString("");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah3", mappingData.host.getName());
+    }
+
+    @Test
     public void testAddRemoveContextVersion() throws Exception {
         final String hostName = "iowejoiejfoiew";
         final int iowPos = 4;

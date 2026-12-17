@@ -86,6 +86,8 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
     private static final Log log = LogFactory.getLog(AprEndpoint.class);
 
+    private static final ThreadLocal<SocketWrapperBase<Long>> localWrapper = new ThreadLocal<>();
+
     // ----------------------------------------------------------------- Fields
 
     /**
@@ -479,6 +481,10 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
     @Override
     public long getSslContext(String sniHostName) {
+        SocketWrapperBase<Long> socketWrapper = localWrapper.get();
+        if (socketWrapper != null) {
+            socketWrapper.setSniHostName(sniHostName);
+        }
         SSLHostConfig sslHostConfig = getSSLHostConfig(sniHostName);
         Long ctx = sslHostConfig.getOpenSslContext();
         if (ctx != null) {
@@ -733,6 +739,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
                 WriteLock wl = ((AprSocketWrapper) socketWrapper).getBlockingStatusWriteLock();
                 wl.lock();
                 try {
+                    localWrapper.set(socketWrapper);
                     if (SSLSocket.handshake(socket) != 0) {
                         if (log.isDebugEnabled()) {
                             log.debug(sm.getString("endpoint.err.handshake") + ": " + SSL.getLastError());
@@ -740,6 +747,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
                         return false;
                     }
                 } finally {
+                    localWrapper.set(null);
                     wl.unlock();
                 }
 
